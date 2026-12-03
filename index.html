@@ -101,11 +101,16 @@ html[data-theme=light] header{background:linear-gradient(135deg,#fff,#e4eaf6)}
 tr.flash td{animation:fl 1.2s 2}
 #cf{position:fixed;inset:0;pointer-events:none;z-index:50}
 #toast{position:fixed;top:96px;left:50%;transform:translateX(-50%);background:var(--s2);border:2px solid var(--gold);border-radius:14px;padding:12px 18px;font-weight:800;text-align:center;z-index:60;box-shadow:0 8px 30px rgba(0,0,0,.5);max-width:92vw}
+.sync-pill{font-size:.7rem;padding:3px 9px;border-radius:999px;background:rgba(56,189,248,.14);color:#7dd3fc;border:1px solid rgba(56,189,248,.35);font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+.sync-pill.synced{background:rgba(52,211,153,.16);color:#6ee7b7;border-color:rgba(52,211,153,.4)}
+.sync-pill.err{background:rgba(239,68,68,.2);color:#fca5a5;border-color:rgba(239,68,68,.4)}
+.sync-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+.sync-row input{flex:1;min-width:180px;max-width:none;text-align:left;font-family:inherit;font-size:.82rem}
 </style>
 </head>
 <body>
 <header><div class="wrap">
-  <div class="top"><h1>🏁 Sfida Hotlap · Tempi migliori</h1><span id="save">✓ Salvataggio automatico</span><button class="btn" id="th" style="padding:4px 10px">☀️</button></div>
+  <div class="top"><h1>🏁 Sfida Hotlap · Tempi migliori</h1><span id="gh-sync-pill" class="sync-pill" title="Stato sincronizzazione GitHub Gist (clicca per configurare o sincronizzare)">☁️ Sync: Locale</span><button class="btn" id="th" style="padding:4px 10px">☀️</button></div>
   <div class="tabs">
     <button class="tab" data-go="ams2">🏎️ AMS2</button>
     <button class="tab" data-go="f125">🏆 F1 2025</button>
@@ -142,6 +147,19 @@ tr.flash td{animation:fl 1.2s 2}
   <div class="rc"><h3>⏱️ Penalità per gli aiuti</h3>
     <p class="sub">Secondi aggiunti al tempo a schermo per ogni aiuto usato. Modificabili: i tempi già inseriti si ricalcolano.</p>
     <div id="pen"></div></div>
+  <div class="rc" id="gh-sync-panel"><h3>☁️ Sincronizzazione Automatica GitHub Gist</h3>
+    <p class="sub">Salva e sincronizza automaticamente tutti i tempi, gli aiuti e i colori su un tuo Gist privato GitHub (così restano salvati anche cambiando PC, telefono o browser).</p>
+    <div class="sync-row">
+      <input type="password" id="input-gh-token" placeholder="Incolla il tuo GitHub Token (permesso gist)" autocomplete="off">
+      <button class="btn" id="btn-gh-connect" style="border-color:var(--gr);color:var(--gr)">🔗 Collega</button>
+    </div>
+    <div class="sync-row">
+      <button class="btn" id="btn-gh-sync-now" disabled>🔄 Sincronizza Ora</button>
+      <button class="btn d" id="btn-gh-disconnect" hidden>Scollega</button>
+      <span id="gh-gist-id-label" class="sub" style="margin-left:auto"></span>
+    </div>
+    <p class="sub" id="gh-sync-status" style="margin-top:8px">Non collegato: i tempi vengono salvati solo su questo dispositivo.</p>
+  </div>
 </section>
 </main>
 <canvas id="cf" hidden></canvas><div id="toast" hidden></div>
@@ -183,8 +201,131 @@ function fix(s){const m=x=>LEG[x]||x,n={};
   PILOTS.forEach((_,i)=>PILOTS[i]=NAMES[i]);
   document.documentElement.dataset.theme=s.theme||"dark";$("th").textContent=s.theme==="light"?"🌙":"☀️"}
 fix(S);S.only={ams2:false,f125:false};
-function save(){try{localStorage.setItem(KEY,JSON.stringify(S));$("save").textContent="✓ Salvato";
-  clearTimeout(save.t);save.t=setTimeout(()=>$("save").textContent="✓ Salvataggio automatico",1200)}catch(e){$("save").textContent="⚠️ Salvataggio non riuscito"}}
+const GH_GIST_FILENAME="sfida_hotlap_dati.json";
+const GH_GIST_DESC="Sfida Hotlap — Backup Automatico Tempi (AMS2 & F1 2025)";
+let ghSyncConfig=(()=>{try{const r=localStorage.getItem("sfida_hotlap_gh_sync");if(r)return JSON.parse(r)}catch(e){}return{token:"",gistId:""}})();
+let ghPushTimer=null,ghSyncBusy=false;
+function saveGhSyncConfig(){try{localStorage.setItem("sfida_hotlap_gh_sync",JSON.stringify(ghSyncConfig))}catch(e){}}
+function setSyncStatus(state,text){
+  const pill=$("gh-sync-pill"),line=$("gh-sync-status"),gl=$("gh-gist-id-label"),bs=$("btn-gh-sync-now"),bd=$("btn-gh-disconnect"),it=$("input-gh-token");
+  const conn=Boolean(ghSyncConfig.token);
+  if(bs)bs.disabled=!conn;
+  if(bd)bd.hidden=!conn;
+  if(it&&conn&&!it.value)it.value=ghSyncConfig.token;
+  if(gl)gl.textContent=ghSyncConfig.gistId?"Gist: "+ghSyncConfig.gistId.slice(0,8)+"…":"";
+  if(line)line.textContent=text;
+  if(pill){
+    pill.className="sync-pill";
+    if(state==="synced"){pill.classList.add("synced");pill.textContent="☁️ Sync OK";}
+    else if(state==="busy"){pill.textContent="☁️ Sync…";}
+    else if(state==="err"){pill.classList.add("err");pill.textContent="⚠️ Errore Sync";}
+    else{pill.textContent="☁️ Sync: Locale";}
+  }
+}
+function ghHeaders(){return{"Authorization":"token "+ghSyncConfig.token.trim(),"Accept":"application/vnd.github+json","Content-Type":"application/json"}}
+function getCloudPayload(){return JSON.stringify(Object.assign({},S,{updatedAt:S.updatedAt||Date.now()}),null,1)}
+function applyCloudPayload(p){
+  if(!p||typeof p!=="object"||!p.rec)return false;
+  S=Object.assign({page:S.page||"t",tab:S.tab||"ams2",cs:S.cs||{sim:"ams2",cat:"gt3_m4"},log:[],pen:{},cat:{ams2:"gt3_m4",f125:"f125"},only:{ams2:false,f125:false}},p,{page:S.page||"t",tab:S.tab||"ams2"});
+  fix(S);
+  try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
+  render();
+if(ghSyncConfig.token){syncWithGitHub();}else{setSyncStatus("idle","Non collegato: i tempi vengono salvati solo su questo dispositivo.");}
+  return true;
+}
+async function findExistingHotlapGist(){
+  const resp=await fetch("https://api.github.com/gists?per_page=100",{headers:ghHeaders()});
+  if(!resp.ok)throw new Error("Token non valido o permessi Gist mancanti (HTTP "+resp.status+")");
+  const list=await resp.json();
+  for(let i=0;i<list.length;i++){if(list[i].files&&list[i].files[GH_GIST_FILENAME])return list[i].id;}
+  return null;
+}
+async function createHotlapGist(){
+  S.updatedAt=Date.now();
+  try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
+  const resp=await fetch("https://api.github.com/gists",{method:"POST",headers:ghHeaders(),body:JSON.stringify({description:GH_GIST_DESC,public:false,files:{[GH_GIST_FILENAME]:{content:getCloudPayload()}}})});
+  if(!resp.ok)throw new Error("Impossibile creare il Gist privato (HTTP "+resp.status+")");
+  const data=await resp.json();
+  return data.id;
+}
+async function pushToHotlapGist(){
+  if(!ghSyncConfig.token||!ghSyncConfig.gistId)return;
+  const resp=await fetch("https://api.github.com/gists/"+ghSyncConfig.gistId,{method:"PATCH",headers:ghHeaders(),body:JSON.stringify({files:{[GH_GIST_FILENAME]:{content:getCloudPayload()}}})});
+  if(!resp.ok)throw new Error("Salvataggio fallito (HTTP "+resp.status+")");
+}
+async function syncWithGitHub(){
+  if(!ghSyncConfig.token){setSyncStatus("idle","Non collegato: i tempi vengono salvati solo su questo dispositivo.");return;}
+  if(ghSyncBusy)return;
+  ghSyncBusy=true;
+  setSyncStatus("busy","Sincronizzazione con GitHub Gist in corso...");
+  try{
+    if(!ghSyncConfig.gistId){
+      const foundId=await findExistingHotlapGist();
+      if(foundId){ghSyncConfig.gistId=foundId;saveGhSyncConfig();}
+      else{
+        ghSyncConfig.gistId=await createHotlapGist();saveGhSyncConfig();
+        const tStr=new Date().toLocaleTimeString("it-IT",{hour:"2-digit",minute:"2-digit"});
+        setSyncStatus("synced","✅ Gist privato creato e sincronizzato alle "+tStr+". Usa lo stesso token sugli altri dispositivi!");
+        ghSyncBusy=false;return;
+      }
+    }
+    const resp=await fetch("https://api.github.com/gists/"+ghSyncConfig.gistId,{headers:ghHeaders()});
+    if(resp.status===404){ghSyncConfig.gistId=await createHotlapGist();saveGhSyncConfig();}
+    else if(!resp.ok){throw new Error("Impossibile leggere il Gist (HTTP "+resp.status+")");}
+    else{
+      const data=await resp.json();
+      const fileObj=data.files&&data.files[GH_GIST_FILENAME];
+      if(fileObj&&fileObj.content){
+        const remote=JSON.parse(fileObj.content);
+        const localTs=S.updatedAt||0;
+        const remoteTs=remote.updatedAt||0;
+        const localCount=Object.keys(S.rec||{}).length;
+        const remoteCount=Object.keys(remote.rec||{}).length;
+        if(remoteTs>localTs||(localCount===0&&remoteCount>0)){
+          applyCloudPayload(remote);
+        }else{
+          await pushToHotlapGist();
+        }
+      }else{
+        await pushToHotlapGist();
+      }
+    }
+    const tStr=new Date().toLocaleTimeString("it-IT",{hour:"2-digit",minute:"2-digit"});
+    setSyncStatus("synced","✅ Sincronizzato con GitHub alle "+tStr+".");
+  }catch(err){
+    setSyncStatus("err","⚠️ "+(err.message||"Errore di rete durante la sincronizzazione."));
+  }finally{
+    ghSyncBusy=false;
+  }
+}
+function scheduleCloudPush(){
+  if(!ghSyncConfig.token)return;
+  if(ghPushTimer)clearTimeout(ghPushTimer);
+  ghPushTimer=setTimeout(async()=>{
+    if(!ghSyncConfig.token||ghSyncBusy)return;
+    ghSyncBusy=true;
+    setSyncStatus("busy","Salvataggio automatico su GitHub...");
+    try{
+      if(!ghSyncConfig.gistId){
+        const found=await findExistingHotlapGist();
+        ghSyncConfig.gistId=found||await createHotlapGist();
+        saveGhSyncConfig();
+      }
+      await pushToHotlapGist();
+      const tStr=new Date().toLocaleTimeString("it-IT",{hour:"2-digit",minute:"2-digit"});
+      setSyncStatus("synced","✅ Salvato automaticamente su GitHub alle "+tStr+".");
+    }catch(err){
+      setSyncStatus("err","⚠️ Errore salvataggio cloud: "+err.message);
+    }finally{
+      ghSyncBusy=false;
+    }
+  },800);
+}
+function save(skipCloud){
+  if(!skipCloud)S.updatedAt=Date.now();
+  try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){setSyncStatus("err","⚠️ Salvataggio locale non riuscito");return}
+  if(!skipCloud)scheduleCloudPush();
+}
 const K=(a,b,c)=>[a,b,c].join("|"), rk=c=>K(S.tab,S.cat[S.tab],c);
 const pen=(sim,id)=>{const v=S.pen[sim]&&S.pen[sim][id];return v!=null?v:(ASSISTS[sim].find(a=>a[0]===id)||[0,0,0])[2]};
 const eff=(e,sim)=>e?Math.round((sec(e[0])+(e[2]||[]).reduce((s,id)=>s+pen(sim,id),0))*1000)/1000:null;
@@ -251,10 +392,10 @@ function renderGraf(){
   CATS[sim].forEach(([cid])=>duel(sim,cid,(r,b)=>r.t.forEach((x,i)=>{if(x){sum[i]+=(x-b)/b*100;n[i]++}})));
   const avg=sum.map((s,i)=>n[i]?s/n[i]:null),mx=Math.max(.01,...avg.filter(x=>x!=null));
   h+=`<div class="gc"><h3>🎯 Costanza</h3><p class="sub">Distacco medio dal migliore, in percentuale sul tempo. Più è corta la barra, più sei vicino al record ovunque.</p>${PILOTS.map((p,i)=>`<div class="hrow"><b style="color:${COL[i]}">${p}</b><div class="hb"><i style="width:${avg[i]==null?0:Math.max(3,avg[i]/mx*100)}%;background:${COL[i]}"></i></div><b>${avg[i]==null?"—":avg[i].toFixed(2)+"%"}</b></div>`).join("")}</div>`;
-  // 3 distacco per pista
-  const rows=[];duel(sim,cat,(r,b)=>rows.push([r,b]));
+  // 3 distacco per pista (mostra anche piste con un solo tempo)
+  const rows=recs(sim,cat).map(r=>[r,Math.min(...r.t.filter(x=>x))]);
   let gm=.001;rows.forEach(([r,b])=>gm=Math.max(gm,Math.max(...r.t.filter(x=>x))-b));
-  h+=`<div class="gc"><h3>📍 Distacco pista per pista</h3><p class="sub">Il più veloce è a sinistra con il cerchio oro. A destra il distacco del più lento.</p>${rows.map(([r,b])=>`<div class="drow"><span>${short(r.c)}</span><div class="dl">${r.t.map((x,i)=>x?`<u class="${x===b?"w":""}" style="left:${(x-b)/gm*100}%;background:${COL[i]}" title="${PILOTS[i]} ${fmt(x)}">${x>b?`<i>+${(x-b).toFixed(3)}</i>`:""}</u>`:"").join("")}</div><b>+${(Math.max(...r.t.filter(x=>x))-b).toFixed(2)}</b></div>`).join("")||'<p class="sub">Servono almeno due tempi sulla stessa pista.</p>'}</div>`;
+  h+=`<div class="gc"><h3>📍 Distacco pista per pista</h3><p class="sub">Il più veloce è a sinistra con il cerchio oro. A destra il distacco del più lento (o il tempo se c'è un solo pilota).</p>${rows.map(([r,b])=>{const v=r.t.filter(x=>x),mx=Math.max(...v);return `<div class="drow"><span>${short(r.c)}</span><div class="dl">${r.t.map((x,i)=>x?`<u class="${x===b?"w":""}" style="left:${(x-b)/gm*100}%;background:${COL[i]}" title="${PILOTS[i]} ${fmt(x)}">${x>b?`<i>+${(x-b).toFixed(3)}</i>`:""}</u>`:"").join("")}</div><b>${v.length>1?"+"+(mx-b).toFixed(2):fmt(b)}</b></div>`}).join("")||'<p class="sub">Nessun tempo inserito in questa categoria.</p>'}</div>`;
   // 4 ultimi miglioramenti
   const fd=S.log.filter(x=>x.s===sim).slice(-8).reverse().map(x=>`<div class="fr"><small>${new Date(x.d).toLocaleDateString("it-IT",{day:"2-digit",month:"short"})}</small><span><b style="color:${COL[x.i]}">${PILOTS[x.i]}</b> · ${short(CIRC[sim][x.c])} ${CATS[sim].find(c=>c[0]===x.k)[1]}: ${x.a?fmt(x.a)+" → ":""}<b>${fmt(x.b)}</b> ${x.a?`<span style="color:var(--gr)">−${(x.a-x.b).toFixed(3)}</span>`:"(primo tempo)"}</span></div>`).join("");
   h+=`<div class="gc"><h3>📈 Ultimi aggiornamenti</h3><p class="sub">Chi ha migliorato cosa, da quando usi questa versione.</p>${fd||'<p class="sub">Ancora nessun aggiornamento registrato.</p>'}</div>`;
@@ -273,11 +414,12 @@ function render(){
 }
 
 // ---- eventi
-document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{const g=b.dataset.go;if(g==="ams2"||g==="f125"){S.tab=g;S.page="t"}else S.page=g;save();render();scrollTo(0,0)});
+document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>{const g=b.dataset.go;if(g==="ams2"||g==="f125"){S.tab=g;S.page="t"}else S.page=g;save();render();
+if(ghSyncConfig.token){syncWithGitHub();}else{setSyncStatus("idle","Non collegato: i tempi vengono salvati solo su questo dispositivo.");}scrollTo(0,0)});
 $("bar").onclick=e=>{const b=e.target.closest("button");if(!b)return;if(b.dataset.dice)return sfida();
-  if(b.dataset.cat)S.cat[S.tab]=b.dataset.cat;else S.only[S.tab]=!S.only[S.tab];save();render()};
+  if(b.dataset.cat)S.cat[S.tab]=b.dataset.cat;else S.only[S.tab]=!S.only[S.tab];save(true);render()};
 $("pg-g").onclick=e=>{const b=e.target.closest("button");if(!b)return;
-  if(b.dataset.sim)S.cs={sim:b.dataset.sim,cat:CATS[b.dataset.sim][0][0]};else S.cs.cat=b.dataset.gcat;save();renderGraf()};
+  if(b.dataset.sim)S.cs={sim:b.dataset.sim,cat:CATS[b.dataset.sim][0][0]};else S.cs.cat=b.dataset.gcat;save(true);renderGraf()};
 $("pen").onchange=e=>{const i=e.target;(S.pen[i.dataset.s]=S.pen[i.dataset.s]||{})[i.dataset.id]=Math.max(0,+i.value||0);save()};
 $("tbody").addEventListener("change",e=>{
   const inp=e.target;if(!inp.dataset.i||inp.tagName!=="INPUT")return;
@@ -305,6 +447,26 @@ $("tbody").addEventListener("click",e=>{const b=e.target.closest(".ab");if(!b)re
 $("dlist").onchange=e=>{if(e.target.checked&&EXC.includes(e.target.value))document.querySelectorAll("#dlist input").forEach(x=>{if(x!==e.target&&EXC.includes(x.value))x.checked=false})};
 $("dok").onclick=()=>{ctx.en[2]=[...document.querySelectorAll("#dlist input:checked")].map(x=>x.value);$("dlg").close();save();paintRow(ctx.tr);renderPilots()};
 $("dno").onclick=()=>$("dlg").close();
+$("btn-gh-connect").onclick=()=>{
+  const tok=$("input-gh-token").value.trim();
+  if(!tok){setSyncStatus("err","❌ Incolla prima il tuo Personal Access Token di GitHub.");return;}
+  ghSyncConfig.token=tok;ghSyncConfig.gistId="";saveGhSyncConfig();
+  syncWithGitHub();
+};
+$("btn-gh-sync-now").onclick=()=>syncWithGitHub();
+$("btn-gh-disconnect").onclick=()=>{
+  ghSyncConfig={token:"",gistId:""};saveGhSyncConfig();
+  $("input-gh-token").value="";
+  setSyncStatus("idle","Scollegato da GitHub. I dati locali restano salvati su questo dispositivo.");
+};
+$("gh-sync-pill").onclick=()=>{
+  if(ghSyncConfig.token){syncWithGitHub();}
+  else{
+    S.page="r";save(true);render();
+if(ghSyncConfig.token){syncWithGitHub();}else{setSyncStatus("idle","Non collegato: i tempi vengono salvati solo su questo dispositivo.");}
+    const p=$("gh-sync-panel");if(p)p.scrollIntoView({behavior:"smooth",block:"center"});
+  }
+};
 $("exp").onclick=()=>{const a=document.createElement("a");
   a.href=URL.createObjectURL(new Blob([JSON.stringify(S,null,1)],{type:"application/json"}));
   a.download="hotlap-backup-"+new Date().toISOString().slice(0,10)+".json";a.click()};
@@ -338,10 +500,12 @@ function sfida(){const sim=S.tab,c=[];
   if(!$("dsf").open)$("dsf").showModal()}
 $("sfAgain").onclick=sfida;$("sfNo").onclick=()=>$("dsf").close();
 $("sfGo").onclick=()=>{$("dsf").close();S.cat[S.tab]=pick.cid;S.only[S.tab]=false;save();render();
+if(ghSyncConfig.token){syncWithGitHub();}else{setSyncStatus("idle","Non collegato: i tempi vengono salvati solo su questo dispositivo.");}
   const tr=document.querySelector(`#tbody tr[data-c="${pick.ci}"]`);tr.scrollIntoView({block:"center",behavior:"smooth"});tr.classList.add("flash");setTimeout(()=>tr.classList.remove("flash"),2600)};
 $("th").onclick=()=>{S.theme=S.theme==="light"?"dark":"light";fix(S);save()};
 $("pil").onchange=e=>{S.col[+e.target.dataset.co]=e.target.value;fix(S);save()};
 render();
+if(ghSyncConfig.token){syncWithGitHub();}else{setSyncStatus("idle","Non collegato: i tempi vengono salvati solo su questo dispositivo.");}
 </script>
 </body>
 </html>
